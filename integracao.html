@@ -1,201 +1,671 @@
 <!DOCTYPE html>
 <html lang="pt"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
-<title>Quiz — integração supervisionada</title>
-<style>
-*{box-sizing:border-box}body{margin:0;background:#f3f0f8;color:#241635;font:17px/1.5 Arial,sans-serif}header{background:#46178f;color:#fff;padding:18px 24px}h1{font-size:25px;margin:0}main{max-width:1300px;margin:auto;padding:20px}.card{padding:20px;background:white;border:1px solid #dfd6eb;border-radius:12px;margin-bottom:16px}.controls{display:flex;gap:10px;flex-wrap:wrap}button,.link{font:inherit;padding:11px 16px;border-radius:8px;border:0;background:#46178f;color:white;cursor:pointer;text-decoration:none;display:inline-block}button.secondary,.link{background:#e9e1f5;color:#351768}button:disabled{opacity:.5;cursor:default}button:focus-visible,a:focus-visible{outline:3px solid #b583ef;outline-offset:3px}input{font:inherit;max-width:100%;width:800px;padding:10px}#status{white-space:pre-wrap}#suspensao{position:fixed;inset:0;z-index:20;background:#291052;color:white;padding:40px 24px;text-align:center;overflow:auto}#suspensao button{background:white;color:#46178f;margin-top:18px}iframe{width:100%;min-height:650px;height:75vh;border:0;border-radius:12px;background:white}.bloqueada iframe{visibility:hidden;pointer-events:none}.emProva .preparacao{display:none}.emProva iframe{height:85vh}#log{white-space:pre-wrap;max-height:240px;overflow:auto;font-size:14px}video{position:fixed;width:1px;height:1px;opacity:.01;pointer-events:none;bottom:0;left:0}[hidden]{display:none!important}
-</style></head><body>
-<header><h1>Quiz supervisionado</h1><div id="identidade">Integração GitHub + Apps Script — versão 1</div></header>
-<main>
-<section id="semToken" class="card" hidden><h2>Abrir um teste</h2><p>Prepara um novo teste do professor com anticópia no Sheets. Abre a ligação recebida ou cola-a aqui.</p><input id="tokenInput" aria-label="Token ou ligação do teste"><button id="abrirToken">Abrir</button></section>
-<section class="card">
-  <p id="status" role="status" aria-live="polite">A ligar ao quiz...</p>
-  <div class="preparacao"><p>O quiz continua no servidor da escola. Em Windows, autoriza o <strong>ecrã completo</strong>; depois entra em ecrã inteiro para começar. Só são enviadas duas capturas após uma ocorrência, aos 0,1 s e 2 s, quando disponíveis.</p>
-    <div class="controls"><button id="partilhar" disabled>1. Autorizar ecrã completo</button><button id="iniciar" disabled>2. Iniciar em ecrã inteiro</button></div>
-  </div>
-  <p id="fonte"></p>
-  <div class="controls"><a id="acessoGoogle" class="link" target="_blank" rel="noopener noreferrer">Verificar acesso Google</a><button id="recarregar" class="secondary">Voltar a carregar o quiz</button><button id="parar" class="secondary" disabled>Interromper partilha</button></div>
-</section>
-<section id="zonaQuiz" aria-label="Quiz"><iframe id="quizFrame" title="Quiz escolar" allow="fullscreen" allowfullscreen referrerpolicy="no-referrer"></iframe></section>
-<details class="card"><summary>Diagnóstico da ligação</summary><pre id="log"></pre></details>
-<video id="screenVideo" muted playsinline aria-hidden="true"></video>
-</main>
-<div id="suspensao" hidden><h2>Prova suspensa</h2><p id="motivoSuspensao">Aguarda a decisão do professor.</p><p>Regressar à página não desbloqueia a tentativa. As imagens disponíveis são consultadas apenas pelo professor.</p><button id="consultar">Verificar autorização / Repetir envio</button></div>
-<script>
-'use strict';
-var SERVIDOR = 'https://script.google.com/a/macros/aebuzio.pt/s/AKfycbwu6NCD_u-V1BLLaYZwxfRqkKB7v22j-TKTv3JX7p-R-2qC2GLgq_Hf_LAFwxj-fgBa/exec';
-var PROTOCOLO = 'QUIZ_PONTE_V1';
-var token = new URL(location.href).searchParams.get('t') || '';
-var canal = '', peer = null, peerOrigin = '', config = null;
-var active = false, starting = false, suspended = false, preparing = false;
-var stream = null, video = document.getElementById('screenVideo'), timers = [], epoch = 0;
-var pending = null, loadTimer = null, consultTimer = null, focusTimer = null;
-function el(id){return document.getElementById(id);}
-function log(text){el('log').textContent=(new Date().toLocaleTimeString('pt-PT')+' — '+text+'\n'+el('log').textContent).slice(0,7000);}
-function status(text){el('status').textContent=text;}
-function windows(){var p=navigator.userAgentData&&navigator.userAgentData.platform;return /windows|win32|win64/i.test(p||navigator.platform||'');}
-function hasScreen(){var t=stream&&stream.getVideoTracks()[0];return Boolean(t&&t.readyState==='live'&&t.getSettings().displaySurface==='monitor');}
-function environment(){return {plataforma:windows()?'Windows':'Outro',ecraInteiro:Boolean(document.fullscreenElement),capturaCompleta:hasScreen(),ponteGithub:true};}
-function randomId(){var b=new Uint8Array(16);crypto.getRandomValues(b);return Array.from(b,function(x){return x.toString(16).padStart(2,'0');}).join('');}
-function send(tipo,dados){if(peer){peer.postMessage({protocolo:PROTOCOLO,canal:canal,token:token,tipo:tipo,dados:dados||{}},peerOrigin);}}
-function storageKey(){return 'quiz-github-pendente-'+token;}
-function savePending(){try{if(pending)localStorage.setItem(storageKey(),JSON.stringify(pending));else localStorage.removeItem(storageKey());}catch(e){}}
-function cancelCaptures(){epoch++;timers.forEach(clearTimeout);timers=[];}
-function stopStream(){cancelCaptures();if(stream)stream.getTracks().forEach(function(t){t.stop();});stream=null;video.srcObject=null;}
-function controls(){
-  var ready=Boolean(config&&peer&&!active&&!starting&&!suspended&&!preparing);
-  el('partilhar').hidden=!windows();el('partilhar').disabled=!ready;
-  el('iniciar').disabled=!ready||(windows()&&!hasScreen());
-  el('parar').disabled=!stream;el('recarregar').disabled=active||starting;
-  el('acessoGoogle').hidden=active;
-}
-function blocked(text){
-  suspended=true;active=false;starting=false;
-  document.body.classList.remove('emProva');document.body.classList.add('bloqueada');
-  el('suspensao').hidden=false;el('motivoSuspensao').textContent=text;controls();
-}
-function loadQuiz(){
-  if(active||starting)return;
-  stopStream();peer=null;peerOrigin='';config=null;canal=randomId();preparing=false;
-  el('suspensao').hidden=true;document.body.classList.remove('bloqueada','emProva');
-  try{pending=JSON.parse(localStorage.getItem(storageKey())||'null');}catch(e){pending=null;}
-  suspended=Boolean(pending);controls();
-  el('acessoGoogle').href=SERVIDOR+'?t='+encodeURIComponent(token)+'&acesso=1';
-  el('quizFrame').src=SERVIDOR+'?t='+encodeURIComponent(token)+'&ponte=1&canal='+canal;
-  status('A aguardar a identificação escolar e o carregamento do quiz...');log('Quiz pedido à implementação configurada.');
-  clearTimeout(loadTimer);
-  loadTimer=setTimeout(function(){if(!config){status('O quiz ainda não confirmou a ligação. Clica em Verificar acesso Google, confirma a conta escolar e depois em Voltar a carregar o quiz. Se continuar vazio, envia o diagnóstico; pode haver uma restrição de autenticação ou de cookies na incorporação.');}},20000);
-}
-async function share(){
-  if(active||starting||suspended||preparing||!config)return;
-  preparing=true;controls();
-  try{
-    if(!window.isSecureContext||window.top!==window.self)throw Error('Abre diretamente o endereço HTTPS desta página.');
-    if(!navigator.mediaDevices||!navigator.mediaDevices.getDisplayMedia)throw Error('Este navegador não suporta a captura exigida.');
-    stopStream();
-    stream=await navigator.mediaDevices.getDisplayMedia({video:{displaySurface:'monitor',frameRate:{ideal:5,max:5}},audio:false});
-    if(!hasScreen())throw Error('Escolhe o ecrã completo, não uma janela nem um separador.');
-    video.srcObject=stream;await video.play();
-    stream.getVideoTracks()[0].addEventListener('ended',function(){if(active)suspend('PARTILHA_INTERROMPIDA');controls();});
-    var s=stream.getVideoTracks()[0].getSettings();
-    el('fonte').textContent='Fonte: '+s.displaySurface+' — '+(s.width||video.videoWidth)+' × '+(s.height||video.videoHeight)+'. Apenas o monitor escolhido é partilhado.';
-    status('Ecrã completo autorizado. Clica em Iniciar em ecrã inteiro.');log('Partilha do monitor autorizada.');
-  }catch(e){stopStream();status('Não foi possível preparar a captura: '+e.message);log('Preparação falhou: '+e.message);}
-  finally{preparing=false;controls();}
-}
-async function start(){
-  if(!config||!peer||active||starting||suspended||preparing)return;
-  starting=true;controls();
-  try{
-    if(!config.supervisao.permitirNaoWindows&&!windows())throw Error('Esta prova só permite Windows.');
-    if(windows()&&!hasScreen())throw Error('Autoriza o ecrã completo antes de iniciar.');
-    if(!document.documentElement.requestFullscreen||!document.fullscreenEnabled)throw Error('O ecrã inteiro não está disponível.');
-    if(!document.fullscreenElement)await document.documentElement.requestFullscreen();
-    if(document.hidden||!document.hasFocus()||!document.fullscreenElement)throw Error('Mantém a página ativa e em ecrã inteiro.');
-    status('A confirmar o início no servidor...');send('INICIAR',environment());
-  }catch(e){starting=false;status(e.message);controls();}
-}
-function suspend(reason,providedEvent){
-  if(!active)return;
-  active=false;starting=false;cancelCaptures();
-  pending={evento:providedEvent||randomId(),motivo:reason,inicio:Date.now()};savePending();
-  blocked('Saída detetada: '+reason+'. A ocorrência está a ser enviada ao professor.');
-  send('SUSPENDER',pending);var e=epoch,p=pending;
-  timers.push(setTimeout(function(){return capture(e,p,1);},100));
-  timers.push(setTimeout(function(){return capture(e,p,2);},2000));
-  log('Suspensão imediata; capturas agendadas para 0,1 s e 2 s.');
-}
-async function capture(e,p,number){
-  if(e!==epoch||!suspended||pending!==p)return;
-  var bitmap=null,image=null;
-  try{
-    if(!hasScreen())throw Error('Partilha indisponível.');
-    var track=stream.getVideoTracks()[0];
-    if(typeof ImageCapture==='function'){
-      try{bitmap=await new ImageCapture(track).grabFrame();}catch(ignore){}
-    }
-    if(e!==epoch||!suspended||pending!==p||!hasScreen())return;
-    var source=bitmap||video,width=bitmap?bitmap.width:video.videoWidth,height=bitmap?bitmap.height:video.videoHeight;
-    if(!width||!height)throw Error('Fotograma indisponível.');
-    var canvas=document.createElement('canvas');canvas.width=Math.min(1100,width);canvas.height=Math.round(height*canvas.width/width);
-    canvas.getContext('2d').drawImage(source,0,0,canvas.width,canvas.height);
-    image=canvas.toDataURL('image/jpeg',0.6);
-    if(image.length>450000){image=canvas.toDataURL('image/jpeg',0.35);}
-    if(image.length>450000)throw Error('A imagem excede o limite de envio.');
-    send('CAPTURA',{evento:p.evento,numero:number,imagem:image,atrasoMs:Date.now()-p.inicio,paginaAtiva:!document.hidden&&document.hasFocus()});
-    log('Captura '+number+' entregue à ponte autenticada para guardar no relatório.');
-  }catch(err){log('Captura '+number+' indisponível: '+err.message);}
-  finally{if(bitmap&&typeof bitmap.close==='function')bitmap.close();}
-}
-function checkFocus(){
-  clearTimeout(focusTimer);
-  focusTimer=setTimeout(function(){
-    // Clicar dentro do quiz não é abandonar a janela: o documento superior
-    // mantém foco através do iframe. O foco é verificado na tarefa seguinte.
-    if(active&&(document.hidden||!document.hasFocus()))suspend('PERDA_DE_FOCO');
-  },0);
-}
-window.addEventListener('message',function(e){
-  var m=e.data;
-  var googleOrigin=e.origin==='https://script.google.com'||/^https:\/\/(?:[a-z0-9-]+-)?script\.googleusercontent\.com$/.test(e.origin);
-  if(!googleOrigin||!m||m.protocolo!==PROTOCOLO||m.canal!==canal||m.token!==token)return;
-  if(m.tipo==='PRONTA'){
-    if(peer&&peer!==e.source)return;
-    peer=e.source;peerOrigin=e.origin;send('LIGAR',environment());log('Canal com a página Google reconhecido.');return;
-  }
-  if(!peer||e.source!==peer||e.origin!==peerOrigin)return;
-  var d=m.dados||{};
-  if(m.tipo==='CONFIGURACAO'){
-    config=d;clearTimeout(loadTimer);
-    el('identidade').textContent=d.titulo+' — '+d.aluno+(d.modoTeste?' — TESTE DO PROFESSOR':'');
-    log('Conta escolar e configuração recebidas do servidor.');
-    if(pending){blocked('Existe uma ocorrência pendente. Aguarda autorização do professor.');send('SUSPENDER',pending);}
-    else if(!active&&!starting&&!suspended){status('Quiz ligado à conta escolar. Prepara a partilha e inicia.');}
-    controls();
-  }else if(m.tipo==='INICIADA'){
-    starting=false;active=true;suspended=false;pending=null;savePending();
-    el('suspensao').hidden=true;document.body.classList.remove('bloqueada');document.body.classList.add('emProva');
-    if(document.hidden||!document.hasFocus()||!document.fullscreenElement||(windows()&&!hasScreen())){suspend('SAIDA_DURANTE_INICIO');return;}
-    status('Prova em curso.');controls();log('Início confirmado pelo servidor.');
-  }else if(m.tipo==='SUSPENSA'){
-    if(active){suspend(d.motivo||'SUSPENSAO_REPORTADA_PELO_QUIZ',d.evento);}
-    else{blocked('A tentativa está suspensa. Usa o painel do professor para decidir.');}
-    clearTimeout(consultTimer);el('consultar').disabled=false;
-  }else if(m.tipo==='OCORRENCIA_REGISTADA'){
-    el('motivoSuspensao').textContent='Ocorrência confirmada no servidor. Aguarda autorização do professor.';log('Suspensão confirmada no servidor.');
-  }else if(m.tipo==='AUTORIZADA'){
-    cancelCaptures();pending=null;savePending();suspended=false;starting=false;
-    el('suspensao').hidden=true;document.body.classList.remove('bloqueada');
-    clearTimeout(consultTimer);el('consultar').disabled=false;
-    status('O professor autorizou a retoma. Prepara novamente as condições necessárias e clica em Iniciar.');controls();
-  }else if(m.tipo==='TERMINADA'){
-    active=false;starting=false;suspended=false;pending=null;savePending();stopStream();
-    el('suspensao').hidden=true;document.body.classList.remove('bloqueada','emProva');
-    status('Prova terminada. Consulta a mensagem do quiz.');controls();el('iniciar').disabled=true;el('partilhar').disabled=true;
-    clearTimeout(consultTimer);log('Fim confirmado pelo quiz.');
-  }else if(m.tipo==='CAPTURA_GUARDADA'){log('Captura '+d.numero+' guardada no relatório privado.');}
-  else if(m.tipo==='VERIFICAR_FOCO'){checkFocus();}
-  else if(m.tipo==='PEDIR_PREPARACAO'){status('Usa os botões desta página para autorizar a partilha e iniciar em ecrã inteiro.');}
-  else if(m.tipo==='ERRO'){clearTimeout(loadTimer);starting=false;status(d.mensagem||'Não foi possível iniciar.');controls();log(d.mensagem||'Erro do quiz.');}
-  else if(m.tipo==='AVISO'){el('motivoSuspensao').textContent=d.mensagem||'Aguarda confirmação.';el('consultar').disabled=false;clearTimeout(consultTimer);log(d.mensagem||'Aviso do quiz.');}
-});
-el('partilhar').addEventListener('click',share);el('iniciar').addEventListener('click',start);el('recarregar').addEventListener('click',loadQuiz);
-el('parar').addEventListener('click',function(){if(active)suspend('PARTILHA_INTERROMPIDA');stopStream();controls();});
-el('consultar').addEventListener('click',function(){
-  if(!peer){el('motivoSuspensao').textContent='Sem ligação ao quiz. Verifica o acesso Google e recarrega a página.';return;}
-  el('consultar').disabled=true;send('CONSULTAR',{});clearTimeout(consultTimer);
-  consultTimer=setTimeout(function(){el('consultar').disabled=false;el('motivoSuspensao').textContent='Ainda não foi possível confirmar a autorização. Verifica a ligação e tenta novamente.';},20000);
-});
-el('abrirToken').addEventListener('click',function(){
-  var value=el('tokenInput').value.trim();
-  try{if(!/^[a-f0-9-]{36}$/i.test(value))value=new URL(value).searchParams.get('t')||'';}catch(e){value='';}
-  if(!/^[a-f0-9-]{36}$/i.test(value)){status('Cola a ligação completa de um teste ou um token válido.');return;}
-  location.href=location.pathname+'?t='+encodeURIComponent(value);
-});
-window.addEventListener('blur',checkFocus);
-document.addEventListener('visibilitychange',function(){if(document.hidden&&active)suspend('PAGINA_OCULTA');});
-document.addEventListener('fullscreenchange',function(){if(!document.fullscreenElement&&active)suspend('SAIDA_ECRA_INTEIRO');});
-window.addEventListener('offline',function(){if(active)suspend('LIGACAO_INTERROMPIDA');});
-window.addEventListener('pagehide',function(){if(active)suspend('PAGINA_ABANDONADA');stopStream();});
-if(/^[a-f0-9-]{36}$/i.test(token)){loadQuiz();}
-else{el('semToken').hidden=false;el('zonaQuiz').hidden=true;el('recarregar').disabled=true;el('acessoGoogle').hidden=true;status('Prepara um teste do professor com anticópia e abre o respetivo link.');}
-</script></body></html>
+    <title>Quiz — integração supervisionada</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #f3f0f8;
+        color: #241635;
+        font:
+          17px/1.5 Arial,
+          sans-serif;
+      }
+      header {
+        background: #46178f;
+        color: #fff;
+        padding: 18px 24px;
+      }
+      h1 {
+        font-size: 25px;
+        margin: 0;
+      }
+      main {
+        max-width: 1300px;
+        margin: auto;
+        padding: 20px;
+      }
+      .card {
+        padding: 20px;
+        background: white;
+        border: 1px solid #dfd6eb;
+        border-radius: 12px;
+        margin-bottom: 16px;
+      }
+      .controls {
+        display: flex;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      button,
+      .link {
+        font: inherit;
+        padding: 11px 16px;
+        border-radius: 8px;
+        border: 0;
+        background: #46178f;
+        color: white;
+        cursor: pointer;
+        text-decoration: none;
+        display: inline-block;
+      }
+      button.secondary,
+      .link {
+        background: #e9e1f5;
+        color: #351768;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      button:focus-visible,
+      a:focus-visible {
+        outline: 3px solid #b583ef;
+        outline-offset: 3px;
+      }
+      input {
+        font: inherit;
+        max-width: 100%;
+        width: 800px;
+        padding: 10px;
+      }
+      #status {
+        white-space: pre-wrap;
+      }
+      #suspensao {
+        position: fixed;
+        inset: 0;
+        z-index: 20;
+        background: #291052;
+        color: white;
+        padding: 40px 24px;
+        text-align: center;
+        overflow: auto;
+      }
+      #suspensao button {
+        background: white;
+        color: #46178f;
+        margin-top: 18px;
+      }
+      iframe {
+        width: 100%;
+        min-height: 650px;
+        height: 75vh;
+        border: 0;
+        border-radius: 12px;
+        background: white;
+      }
+      .bloqueada iframe {
+        visibility: hidden;
+        pointer-events: none;
+      }
+      .emProva .preparacao {
+        display: none;
+      }
+      .emProva iframe {
+        height: 85vh;
+      }
+      #log {
+        white-space: pre-wrap;
+        max-height: 240px;
+        overflow: auto;
+        font-size: 14px;
+      }
+      video {
+        position: fixed;
+        width: 1px;
+        height: 1px;
+        opacity: 0.01;
+        pointer-events: none;
+        bottom: 0;
+        left: 0;
+      }
+      [hidden] {
+        display: none !important;
+      }
+    </style></head><body>
+    <header><h1>Quiz supervisionado</h1><div id="identidade">Integração GitHub + Apps Script — diagnóstico 2</div></header>
+    <main>
+      <section id="semToken" class="card" hidden><h2>Abrir um teste</h2><p>Prepara um novo teste do professor com anticópia no Sheets. Abre a ligação recebida ou cola-a aqui.</p><input id="tokenInput" aria-label="Token ou ligação do teste"><button id="abrirToken">Abrir</button></section>
+      <section class="card">
+        <p id="status" role="status" aria-live="polite">A ligar ao quiz...</p>
+        <div class="preparacao"><p>O quiz continua no servidor da escola. Em Windows, autoriza o <strong>ecrã completo</strong>; depois entra em ecrã inteiro para começar. Só são enviadas duas capturas após uma ocorrência, aos 0,1 s e 2 s, quando disponíveis.</p>
+          <div class="controls"><button id="partilhar" disabled>1. Autorizar ecrã completo</button><button id="iniciar" disabled>2. Iniciar em ecrã inteiro</button></div>
+        </div>
+        <p id="fonte"></p>
+        <div class="controls"><a id="acessoGoogle" class="link" target="_blank" rel="noopener noreferrer">Verificar acesso Google</a><button id="recarregar" class="secondary">Voltar a carregar o quiz</button><button id="parar" class="secondary" disabled>Interromper partilha</button></div>
+      </section>
+      <section id="zonaQuiz" aria-label="Quiz"><iframe id="quizFrame" title="Quiz escolar" allow="fullscreen" allowfullscreen referrerpolicy="no-referrer"></iframe></section>
+      <details class="card"><summary>Diagnóstico da ligação</summary><pre id="log"></pre></details>
+      <video id="screenVideo" muted playsinline aria-hidden="true"></video>
+    </main>
+    <div id="suspensao" hidden><h2>Prova suspensa</h2><p id="motivoSuspensao">Aguarda a decisão do professor.</p><p>Regressar à página não desbloqueia a tentativa. As imagens disponíveis são consultadas apenas pelo professor.</p><button id="consultar">Verificar autorização / Repetir envio</button></div>
+    <script>
+      "use strict";
+      var SERVIDOR =
+        "https://script.google.com/a/macros/aebuzio.pt/s/AKfycbwu6NCD_u-V1BLLaYZwxfRqkKB7v22j-TKTv3JX7p-R-2qC2GLgq_Hf_LAFwxj-fgBa/exec";
+      var PROTOCOLO = "QUIZ_PONTE_V1";
+      var token = new URL(location.href).searchParams.get("t") || "";
+      var canal = "",
+        peer = null,
+        peerOrigin = "",
+        config = null;
+      var active = false,
+        starting = false,
+        suspended = false,
+        preparing = false;
+      var stream = null,
+        video = document.getElementById("screenVideo"),
+        timers = [],
+        epoch = 0;
+      var pending = null,
+        loadTimer = null,
+        consultTimer = null,
+        focusTimer = null;
+      var frameLoaded = false,
+        diagnosticOrigins = Object.create(null);
+      function el(id) {
+        return document.getElementById(id);
+      }
+      function log(text) {
+        el("log").textContent = (
+          new Date().toLocaleTimeString("pt-PT") +
+          " — " +
+          text +
+          "\n" +
+          el("log").textContent
+        ).slice(0, 7000);
+      }
+      function status(text) {
+        el("status").textContent = text;
+      }
+      function windows() {
+        var p = navigator.userAgentData && navigator.userAgentData.platform;
+        return /windows|win32|win64/i.test(p || navigator.platform || "");
+      }
+      function hasScreen() {
+        var t = stream && stream.getVideoTracks()[0];
+        return Boolean(
+          t &&
+          t.readyState === "live" &&
+          t.getSettings().displaySurface === "monitor",
+        );
+      }
+      function environment() {
+        return {
+          plataforma: windows() ? "Windows" : "Outro",
+          ecraInteiro: Boolean(document.fullscreenElement),
+          capturaCompleta: hasScreen(),
+          ponteGithub: true,
+        };
+      }
+      function randomId() {
+        var b = new Uint8Array(16);
+        crypto.getRandomValues(b);
+        return Array.from(b, function (x) {
+          return x.toString(16).padStart(2, "0");
+        }).join("");
+      }
+      function send(tipo, dados) {
+        if (peer) {
+          peer.postMessage(
+            {
+              protocolo: PROTOCOLO,
+              canal: canal,
+              token: token,
+              tipo: tipo,
+              dados: dados || {},
+            },
+            peerOrigin,
+          );
+        }
+      }
+      function storageKey() {
+        return "quiz-github-pendente-" + token;
+      }
+      function savePending() {
+        try {
+          if (pending) localStorage.setItem(storageKey(), JSON.stringify(pending));
+          else localStorage.removeItem(storageKey());
+        } catch (e) {}
+      }
+      function cancelCaptures() {
+        epoch++;
+        timers.forEach(clearTimeout);
+        timers = [];
+      }
+      function stopStream() {
+        cancelCaptures();
+        if (stream)
+          stream.getTracks().forEach(function (t) {
+            t.stop();
+          });
+        stream = null;
+        video.srcObject = null;
+      }
+      function controls() {
+        var ready = Boolean(
+          config && peer && !active && !starting && !suspended && !preparing,
+        );
+        el("partilhar").hidden = !windows();
+        el("partilhar").disabled = !ready;
+        el("iniciar").disabled = !ready || (windows() && !hasScreen());
+        el("parar").disabled = !stream;
+        el("recarregar").disabled = active || starting;
+        el("acessoGoogle").hidden = active;
+      }
+      function blocked(text) {
+        suspended = true;
+        active = false;
+        starting = false;
+        document.body.classList.remove("emProva");
+        document.body.classList.add("bloqueada");
+        el("suspensao").hidden = false;
+        el("motivoSuspensao").textContent = text;
+        controls();
+      }
+      function loadQuiz() {
+        if (active || starting) return;
+        stopStream();
+        peer = null;
+        peerOrigin = "";
+        config = null;
+        canal = randomId();
+        preparing = false;
+        frameLoaded = false;
+        diagnosticOrigins = Object.create(null);
+        el("suspensao").hidden = true;
+        document.body.classList.remove("bloqueada", "emProva");
+        try {
+          pending = JSON.parse(localStorage.getItem(storageKey()) || "null");
+        } catch (e) {
+          pending = null;
+        }
+        suspended = Boolean(pending);
+        controls();
+        el("acessoGoogle").href =
+          SERVIDOR + "?t=" + encodeURIComponent(token) + "&acesso=1";
+        el("quizFrame").src =
+          SERVIDOR + "?t=" + encodeURIComponent(token) + "&ponte=1&canal=" + canal;
+        status("A aguardar a identificação escolar e o carregamento do quiz...");
+        log("[D1 / diagnóstico 2] Quiz pedido à implementação configurada.");
+        clearTimeout(loadTimer);
+        loadTimer = setTimeout(function () {
+          if (config) return;
+          if (peer) {
+            status(
+              "A comunicação com o Google foi estabelecida, mas os dados do quiz ainda não chegaram. Copia o Diagnóstico da ligação para verificarmos esta etapa.",
+            );
+            log("[D4] Canal reconhecido, sem configuração do quiz após 20 segundos.");
+          } else {
+            status(
+              "O Google ainda não confirmou a comunicação com esta página. Se Verificar acesso Google já mostra Conta reconhecida, copia o Diagnóstico da ligação; essa confirmação não verifica a abertura dentro do GitHub.",
+            );
+            log(
+              "[D4] Sem confirmação do canal após 20 segundos. Evento de carregamento da moldura: " +
+                (frameLoaded
+                  ? "recebido (não confirma que o quiz abriu)"
+                  : "não recebido") +
+                ".",
+            );
+          }
+        }, 20000);
+      }
+      async function share() {
+        if (active || starting || suspended || preparing || !config) return;
+        preparing = true;
+        controls();
+        try {
+          if (!window.isSecureContext || window.top !== window.self)
+            throw Error("Abre diretamente o endereço HTTPS desta página.");
+          if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia)
+            throw Error("Este navegador não suporta a captura exigida.");
+          stopStream();
+          stream = await navigator.mediaDevices.getDisplayMedia({
+            video: { displaySurface: "monitor", frameRate: { ideal: 5, max: 5 } },
+            audio: false,
+          });
+          if (!hasScreen())
+            throw Error("Escolhe o ecrã completo, não uma janela nem um separador.");
+          video.srcObject = stream;
+          await video.play();
+          stream.getVideoTracks()[0].addEventListener("ended", function () {
+            if (active) suspend("PARTILHA_INTERROMPIDA");
+            controls();
+          });
+          var s = stream.getVideoTracks()[0].getSettings();
+          el("fonte").textContent =
+            "Fonte: " +
+            s.displaySurface +
+            " — " +
+            (s.width || video.videoWidth) +
+            " × " +
+            (s.height || video.videoHeight) +
+            ". Apenas o monitor escolhido é partilhado.";
+          status("Ecrã completo autorizado. Clica em Iniciar em ecrã inteiro.");
+          log("Partilha do monitor autorizada.");
+        } catch (e) {
+          stopStream();
+          status("Não foi possível preparar a captura: " + e.message);
+          log("Preparação falhou: " + e.message);
+        } finally {
+          preparing = false;
+          controls();
+        }
+      }
+      async function start() {
+        if (!config || !peer || active || starting || suspended || preparing) return;
+        starting = true;
+        controls();
+        try {
+          if (!config.supervisao.permitirNaoWindows && !windows())
+            throw Error("Esta prova só permite Windows.");
+          if (windows() && !hasScreen())
+            throw Error("Autoriza o ecrã completo antes de iniciar.");
+          if (
+            !document.documentElement.requestFullscreen ||
+            !document.fullscreenEnabled
+          )
+            throw Error("O ecrã inteiro não está disponível.");
+          if (!document.fullscreenElement)
+            await document.documentElement.requestFullscreen();
+          if (document.hidden || !document.hasFocus() || !document.fullscreenElement)
+            throw Error("Mantém a página ativa e em ecrã inteiro.");
+          status("A confirmar o início no servidor...");
+          send("INICIAR", environment());
+        } catch (e) {
+          starting = false;
+          status(e.message);
+          controls();
+        }
+      }
+      function suspend(reason, providedEvent) {
+        if (!active) return;
+        active = false;
+        starting = false;
+        cancelCaptures();
+        pending = {
+          evento: providedEvent || randomId(),
+          motivo: reason,
+          inicio: Date.now(),
+        };
+        savePending();
+        blocked(
+          "Saída detetada: " +
+            reason +
+            ". A ocorrência está a ser enviada ao professor.",
+        );
+        send("SUSPENDER", pending);
+        var e = epoch,
+          p = pending;
+        timers.push(
+          setTimeout(function () {
+            return capture(e, p, 1);
+          }, 100),
+        );
+        timers.push(
+          setTimeout(function () {
+            return capture(e, p, 2);
+          }, 2000),
+        );
+        log("Suspensão imediata; capturas agendadas para 0,1 s e 2 s.");
+      }
+      async function capture(e, p, number) {
+        if (e !== epoch || !suspended || pending !== p) return;
+        var bitmap = null,
+          image = null;
+        try {
+          if (!hasScreen()) throw Error("Partilha indisponível.");
+          var track = stream.getVideoTracks()[0];
+          if (typeof ImageCapture === "function") {
+            try {
+              bitmap = await new ImageCapture(track).grabFrame();
+            } catch (ignore) {}
+          }
+          if (e !== epoch || !suspended || pending !== p || !hasScreen()) return;
+          var source = bitmap || video,
+            width = bitmap ? bitmap.width : video.videoWidth,
+            height = bitmap ? bitmap.height : video.videoHeight;
+          if (!width || !height) throw Error("Fotograma indisponível.");
+          var canvas = document.createElement("canvas");
+          canvas.width = Math.min(1100, width);
+          canvas.height = Math.round((height * canvas.width) / width);
+          canvas
+            .getContext("2d")
+            .drawImage(source, 0, 0, canvas.width, canvas.height);
+          image = canvas.toDataURL("image/jpeg", 0.6);
+          if (image.length > 450000) {
+            image = canvas.toDataURL("image/jpeg", 0.35);
+          }
+          if (image.length > 450000)
+            throw Error("A imagem excede o limite de envio.");
+          send("CAPTURA", {
+            evento: p.evento,
+            numero: number,
+            imagem: image,
+            atrasoMs: Date.now() - p.inicio,
+            paginaAtiva: !document.hidden && document.hasFocus(),
+          });
+          log(
+            "Captura " +
+              number +
+              " entregue à ponte autenticada para guardar no relatório.",
+          );
+        } catch (err) {
+          log("Captura " + number + " indisponível: " + err.message);
+        } finally {
+          if (bitmap && typeof bitmap.close === "function") bitmap.close();
+        }
+      }
+      function checkFocus() {
+        clearTimeout(focusTimer);
+        focusTimer = setTimeout(function () {
+          // Clicar dentro do quiz não é abandonar a janela: o documento superior
+          // mantém foco através do iframe. O foco é verificado na tarefa seguinte.
+          if (active && (document.hidden || !document.hasFocus()))
+            suspend("PERDA_DE_FOCO");
+        }, 0);
+      }
+      window.addEventListener("message", function (e) {
+        var m = e.data;
+        var googleOrigin =
+          e.origin === "https://script.google.com" ||
+          /^https:\/\/(?:[a-z0-9-]+-)?script\.googleusercontent\.com$/.test(e.origin);
+        if (!m || m.protocolo !== PROTOCOLO || m.canal !== canal || m.token !== token)
+          return;
+        if (!googleOrigin) {
+          // Diagnóstico apenas: mantém a lista de origens autorizadas e não regista dados da prova.
+          var originText = String(e.origin).slice(0, 200);
+          if (!diagnosticOrigins[originText]) {
+            diagnosticOrigins[originText] = true;
+            log(
+              "[D3] Mensagem da ponte rejeitada: origem não autorizada " +
+                originText +
+                ".",
+            );
+          }
+          return;
+        }
+        if (m.tipo === "PRONTA") {
+          if (peer && peer !== e.source) return;
+          peer = e.source;
+          peerOrigin = e.origin;
+          send("LIGAR", environment());
+          log(
+            "[D3] Canal com a página Google reconhecido. Origem: " + e.origin + ".",
+          );
+          return;
+        }
+        if (!peer || e.source !== peer || e.origin !== peerOrigin) return;
+        var d = m.dados || {};
+        if (m.tipo === "CONFIGURACAO") {
+          config = d;
+          clearTimeout(loadTimer);
+          el("identidade").textContent =
+            d.titulo + " — " + d.aluno + (d.modoTeste ? " — TESTE DO PROFESSOR" : "");
+          log("Conta escolar e configuração recebidas do servidor.");
+          if (pending) {
+            blocked(
+              "Existe uma ocorrência pendente. Aguarda autorização do professor.",
+            );
+            send("SUSPENDER", pending);
+          } else if (!active && !starting && !suspended) {
+            status("Quiz ligado à conta escolar. Prepara a partilha e inicia.");
+          }
+          controls();
+        } else if (m.tipo === "INICIADA") {
+          starting = false;
+          active = true;
+          suspended = false;
+          pending = null;
+          savePending();
+          el("suspensao").hidden = true;
+          document.body.classList.remove("bloqueada");
+          document.body.classList.add("emProva");
+          if (
+            document.hidden ||
+            !document.hasFocus() ||
+            !document.fullscreenElement ||
+            (windows() && !hasScreen())
+          ) {
+            suspend("SAIDA_DURANTE_INICIO");
+            return;
+          }
+          status("Prova em curso.");
+          controls();
+          log("Início confirmado pelo servidor.");
+        } else if (m.tipo === "SUSPENSA") {
+          if (active) {
+            suspend(d.motivo || "SUSPENSAO_REPORTADA_PELO_QUIZ", d.evento);
+          } else {
+            blocked(
+              "A tentativa está suspensa. Usa o painel do professor para decidir.",
+            );
+          }
+          clearTimeout(consultTimer);
+          el("consultar").disabled = false;
+        } else if (m.tipo === "OCORRENCIA_REGISTADA") {
+          el("motivoSuspensao").textContent =
+            "Ocorrência confirmada no servidor. Aguarda autorização do professor.";
+          log("Suspensão confirmada no servidor.");
+        } else if (m.tipo === "AUTORIZADA") {
+          cancelCaptures();
+          pending = null;
+          savePending();
+          suspended = false;
+          starting = false;
+          el("suspensao").hidden = true;
+          document.body.classList.remove("bloqueada");
+          clearTimeout(consultTimer);
+          el("consultar").disabled = false;
+          status(
+            "O professor autorizou a retoma. Prepara novamente as condições necessárias e clica em Iniciar.",
+          );
+          controls();
+        } else if (m.tipo === "TERMINADA") {
+          active = false;
+          starting = false;
+          suspended = false;
+          pending = null;
+          savePending();
+          stopStream();
+          el("suspensao").hidden = true;
+          document.body.classList.remove("bloqueada", "emProva");
+          status("Prova terminada. Consulta a mensagem do quiz.");
+          controls();
+          el("iniciar").disabled = true;
+          el("partilhar").disabled = true;
+          clearTimeout(consultTimer);
+          log("Fim confirmado pelo quiz.");
+        } else if (m.tipo === "CAPTURA_GUARDADA") {
+          log("Captura " + d.numero + " guardada no relatório privado.");
+        } else if (m.tipo === "VERIFICAR_FOCO") {
+          checkFocus();
+        } else if (m.tipo === "PEDIR_PREPARACAO") {
+          status(
+            "Usa os botões desta página para autorizar a partilha e iniciar em ecrã inteiro.",
+          );
+        } else if (m.tipo === "ERRO") {
+          clearTimeout(loadTimer);
+          starting = false;
+          status(d.mensagem || "Não foi possível iniciar.");
+          controls();
+          log(d.mensagem || "Erro do quiz.");
+        } else if (m.tipo === "AVISO") {
+          el("motivoSuspensao").textContent = d.mensagem || "Aguarda confirmação.";
+          el("consultar").disabled = false;
+          clearTimeout(consultTimer);
+          log(d.mensagem || "Aviso do quiz.");
+        }
+      });
+      el("quizFrame").addEventListener("load", function () {
+        frameLoaded = true;
+        log(
+          "[D2] A moldura terminou uma navegação. Este evento também ocorre em páginas de acesso ou de erro.",
+        );
+      });
+      el("partilhar").addEventListener("click", share);
+      el("iniciar").addEventListener("click", start);
+      el("recarregar").addEventListener("click", loadQuiz);
+      el("parar").addEventListener("click", function () {
+        if (active) suspend("PARTILHA_INTERROMPIDA");
+        stopStream();
+        controls();
+      });
+      el("consultar").addEventListener("click", function () {
+        if (!peer) {
+          el("motivoSuspensao").textContent =
+            "Sem ligação ao quiz. Verifica o acesso Google e recarrega a página.";
+          return;
+        }
+        el("consultar").disabled = true;
+        send("CONSULTAR", {});
+        clearTimeout(consultTimer);
+        consultTimer = setTimeout(function () {
+          el("consultar").disabled = false;
+          el("motivoSuspensao").textContent =
+            "Ainda não foi possível confirmar a autorização. Verifica a ligação e tenta novamente.";
+        }, 20000);
+      });
+      el("abrirToken").addEventListener("click", function () {
+        var value = el("tokenInput").value.trim();
+        try {
+          if (!/^[a-f0-9-]{36}$/i.test(value))
+            value = new URL(value).searchParams.get("t") || "";
+        } catch (e) {
+          value = "";
+        }
+        if (!/^[a-f0-9-]{36}$/i.test(value)) {
+          status("Cola a ligação completa de um teste ou um token válido.");
+          return;
+        }
+        location.href = location.pathname + "?t=" + encodeURIComponent(value);
+      });
+      window.addEventListener("blur", checkFocus);
+      document.addEventListener("visibilitychange", function () {
+        if (document.hidden && active) suspend("PAGINA_OCULTA");
+      });
+      document.addEventListener("fullscreenchange", function () {
+        if (!document.fullscreenElement && active) suspend("SAIDA_ECRA_INTEIRO");
+      });
+      window.addEventListener("offline", function () {
+        if (active) suspend("LIGACAO_INTERROMPIDA");
+      });
+      window.addEventListener("pagehide", function () {
+        if (active) suspend("PAGINA_ABANDONADA");
+        stopStream();
+      });
+      if (/^[a-f0-9-]{36}$/i.test(token)) {
+        loadQuiz();
+      } else {
+        el("semToken").hidden = false;
+        el("zonaQuiz").hidden = true;
+        el("recarregar").disabled = true;
+        el("acessoGoogle").hidden = true;
+        status(
+          "Prepara um teste do professor com anticópia e abre o respetivo link.",
+        );
+      }
+    </script></body></html>
