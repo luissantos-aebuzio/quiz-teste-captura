@@ -18,7 +18,7 @@ main{max-width:1080px;margin:auto;padding:24px 20px}h1{font-size:clamp(25px,4vw,
 </style>
 </head>
 <body>
-<header><h1>Teste de captura do ecrã</h1><small>Versão 2 — captura imediata e posterior à saída</small><p>Verificar partilha do ecrã completo, ecrã inteiro e suspensão quando a página perde o foco.</p></header>
+<header><h1>Teste de captura do ecrã</h1><small>Versão 3 — segunda captura após 2 segundos</small><p>Verificar partilha do ecrã completo, ecrã inteiro e suspensão quando a página perde o foco.</p></header>
 <main>
 <div class="notice"><strong>Protótipo sem ligação ao quiz.</strong> As imagens ficam na memória deste navegador. Esta página não as envia para o GitHub, para o professor ou para outro servidor.</div>
 <section class="card" aria-labelledby="prepareTitle">
@@ -39,7 +39,7 @@ main{max-width:1080px;margin:auto;padding:24px 20px}h1{font-size:clamp(25px,4vw,
 <p>Este botão simula uma decisão do professor. Não existe autorização de professor nem proteção de prova real neste protótipo.</p>
 <button id="resume" type="button">Simular autorização para retomar</button>
 </section>
-<section class="card"><h2>Capturas da última ocorrência</h2><p>São tentadas duas imagens locais: no momento da deteção e após cerca de um segundo. Mantém a outra aplicação aberta no mesmo monitor durante alguns segundos antes de regressar.</p><h3>No momento da deteção</h3><p id="captureInfo">Ainda não existe uma captura.</p><img id="capture" hidden alt="Captura local do ecrã partilhado no momento da ocorrência"><h3>Após a transição para a outra aplicação</h3><p id="captureAfterInfo">Ainda não existe uma captura posterior.</p><img id="captureAfter" hidden alt="Captura local posterior à saída do teste"><small class="muted">Não há gravação contínua guardada. A partilha permanece ativa localmente até a terminares. Fechar ou recarregar esta página elimina as capturas e o registo aqui apresentados.</small></section>
+<section class="card"><h2>Capturas da última ocorrência</h2><p>São tentadas duas imagens locais: no momento da deteção e após cerca de dois segundos. Mantém a outra aplicação aberta no mesmo monitor durante alguns segundos antes de regressar.</p><h3>No momento da deteção</h3><p id="captureInfo">Ainda não existe uma captura.</p><img id="capture" hidden alt="Captura local do ecrã partilhado no momento da ocorrência"><h3>Após a transição para a outra aplicação</h3><p id="captureAfterInfo">Ainda não existe uma captura posterior.</p><img id="captureAfter" hidden alt="Captura local posterior à saída do teste"><small class="muted">Não há gravação contínua guardada. A partilha permanece ativa localmente até a terminares. Fechar ou recarregar esta página elimina as capturas e o registo aqui apresentados.</small></section>
 <section class="card"><h2>Registo do teste</h2><ul id="log"></ul><p class="muted">Uma perda de foco é uma ocorrência para análise, não uma conclusão automática de utilização de IA.</p></section>
 <video id="screenVideo" muted playsinline aria-hidden="true"></video>
 </main>
@@ -144,7 +144,7 @@ function suspend(reason) {
   var image = captureFrame();
   el('captureAfter').hidden = true; el('captureAfter').removeAttribute('src');
   el('captureAfterInfo').textContent = 'A aguardar um novo fotograma após a saída...';
-  afterTimer = setTimeout(function() { afterTimer = null; captureAfterDeparture(epoch); }, 1100);
+  afterTimer = setTimeout(function() { afterTimer = null; captureAfterDeparture(epoch); }, 2000);
   el('exercise').hidden = true; el('suspension').hidden = false;
   el('reason').textContent = reason;
   el('capture').hidden = !image;
