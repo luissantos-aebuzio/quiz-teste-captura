@@ -13,12 +13,12 @@ main{max-width:1080px;margin:auto;padding:24px 20px}h1{font-size:clamp(25px,4vw,
 .controls{display:flex;flex-wrap:wrap;gap:12px}button{font:inherit;font-weight:bold;background:#46178f;color:white;border:0;padding:12px 18px;border-radius:8px;cursor:pointer}button.secondary{background:#eae3f4;color:#361569}button:disabled{opacity:.5;cursor:default}button:focus-visible{outline:3px solid #d494ff;outline-offset:3px}
 #state{display:inline-block;border-radius:6px;padding:5px 12px;background:#eae3f4;color:#361569;font-weight:bold;margin-bottom:14px}#state[data-state="active"]{background:#dff4e7;color:#15552b}#state[data-state="suspended"]{background:#ffe1e1;color:#911c1c}
 #message{white-space:pre-wrap;margin-bottom:0}#exercise{background:#f7f3ff;border-left:5px solid #46178f;padding:20px;margin-top:20px}#suspension{border:2px solid #bb3030}
-#capture{display:block;width:100%;height:auto;border:1px solid #d8d0e3;border-radius:8px;margin-top:14px}#log{padding-left:22px;max-height:280px;overflow:auto}#log li{margin-bottom:8px}.muted{color:#62566e}small{font-size:14px}video{display:none}[hidden]{display:none!important}
+#capture,#captureAfter{display:block;width:100%;height:auto;border:1px solid #d8d0e3;border-radius:8px;margin-top:14px}#log{padding-left:22px;max-height:280px;overflow:auto}#log li{margin-bottom:8px}.muted{color:#62566e}small{font-size:14px}video{position:fixed;width:1px;height:1px;opacity:.01;pointer-events:none;bottom:0;left:0}[hidden]{display:none!important}
 @media(max-width:600px){.card{padding:18px}.controls button{width:100%}}
 </style>
 </head>
 <body>
-<header><h1>Teste de captura do ecrã</h1><p>Verificar partilha do ecrã completo, ecrã inteiro e suspensão quando a página perde o foco.</p></header>
+<header><h1>Teste de captura do ecrã</h1><small>Versão 2 — captura imediata e posterior à saída</small><p>Verificar partilha do ecrã completo, ecrã inteiro e suspensão quando a página perde o foco.</p></header>
 <main>
 <div class="notice"><strong>Protótipo sem ligação ao quiz.</strong> As imagens ficam na memória deste navegador. Esta página não as envia para o GitHub, para o professor ou para outro servidor.</div>
 <section class="card" aria-labelledby="prepareTitle">
@@ -30,6 +30,7 @@ main{max-width:1080px;margin:auto;padding:24px 20px}h1{font-size:clamp(25px,4vw,
 <button id="start" type="button" disabled>2. Iniciar em ecrã inteiro</button>
 <button id="stop" type="button" class="secondary" disabled>Terminar teste e partilha</button>
 </div>
+<p id="sourceInfo" class="muted">Fonte partilhada: ainda não autorizada.</p>
 <p id="message" role="status" aria-live="polite">A verificar o ambiente...</p>
 <div id="exercise" hidden><strong>Simulação em curso</strong><p>Agora muda para outro separador ou aplicação, ou sai do ecrã inteiro. O teste deve suspender-se e tentar obter uma captura do ecrã partilhado.</p><p>A imagem pode ainda mostrar esta página ou uma transição. Não prova utilização de IA.</p></div>
 </section>
@@ -38,13 +39,14 @@ main{max-width:1080px;margin:auto;padding:24px 20px}h1{font-size:clamp(25px,4vw,
 <p>Este botão simula uma decisão do professor. Não existe autorização de professor nem proteção de prova real neste protótipo.</p>
 <button id="resume" type="button">Simular autorização para retomar</button>
 </section>
-<section class="card"><h2>Captura da última ocorrência</h2><p id="captureInfo">Ainda não existe uma captura.</p><img id="capture" hidden alt="Captura local do ecrã partilhado no momento da ocorrência"><small class="muted">Não há gravação contínua guardada. A partilha permanece ativa localmente até a terminares. Fechar ou recarregar esta página elimina as capturas e o registo aqui apresentados.</small></section>
+<section class="card"><h2>Capturas da última ocorrência</h2><p>São tentadas duas imagens locais: no momento da deteção e após cerca de um segundo. Mantém a outra aplicação aberta no mesmo monitor durante alguns segundos antes de regressar.</p><h3>No momento da deteção</h3><p id="captureInfo">Ainda não existe uma captura.</p><img id="capture" hidden alt="Captura local do ecrã partilhado no momento da ocorrência"><h3>Após a transição para a outra aplicação</h3><p id="captureAfterInfo">Ainda não existe uma captura posterior.</p><img id="captureAfter" hidden alt="Captura local posterior à saída do teste"><small class="muted">Não há gravação contínua guardada. A partilha permanece ativa localmente até a terminares. Fechar ou recarregar esta página elimina as capturas e o registo aqui apresentados.</small></section>
 <section class="card"><h2>Registo do teste</h2><ul id="log"></ul><p class="muted">Uma perda de foco é uma ocorrência para análise, não uma conclusão automática de utilização de IA.</p></section>
 <video id="screenVideo" muted playsinline aria-hidden="true"></video>
 </main>
 <script>
 'use strict';
 var stream = null, active = false, suspended = false, preparing = false;
+var captureEpoch = 0, afterTimer = null;
 var video = document.getElementById('screenVideo');
 function el(id) { return document.getElementById(id); }
 function log(text) {
@@ -63,7 +65,12 @@ function policyAllowsCapture() {
   try { return !policy || typeof policy.allowsFeature !== 'function' || policy.allowsFeature('display-capture'); }
   catch (e) { return true; }
 }
+function cancelPendingCapture() {
+  captureEpoch++;
+  if (afterTimer !== null) { clearTimeout(afterTimer); afterTimer = null; }
+}
 function stopStream() {
+  cancelPendingCapture();
   if (stream) { stream.getTracks().forEach(function(track) { track.stop(); }); }
   video.srcObject = null; stream = null;
 }
@@ -85,6 +92,10 @@ async function shareScreen() {
       el('start').disabled = true; el('share').disabled = false;
       if (!suspended) { setState('Partilha interrompida', 'ready'); }
     });
+    var settings = stream.getVideoTracks()[0].getSettings();
+    el('sourceInfo').textContent = 'Fonte confirmada pelo navegador: ' + settings.displaySurface +
+      ' (ecrã completo) — ' + (settings.width || video.videoWidth || '?') + ' × ' +
+      (settings.height || video.videoHeight || '?') + ' píxeis. Só o monitor escolhido é partilhado.';
     setState('Ecrã completo autorizado', 'ready');
     el('message').textContent = 'Partilha ativa. Clica em Iniciar em ecrã inteiro para armar a deteção.';
     el('start').disabled = suspended; el('stop').disabled = false;
@@ -128,7 +139,12 @@ function captureFrame() {
 function suspend(reason) {
   if (!active) { return; }
   active = false; suspended = true;
+  cancelPendingCapture();
+  var epoch = captureEpoch;
   var image = captureFrame();
+  el('captureAfter').hidden = true; el('captureAfter').removeAttribute('src');
+  el('captureAfterInfo').textContent = 'A aguardar um novo fotograma após a saída...';
+  afterTimer = setTimeout(function() { afterTimer = null; captureAfterDeparture(epoch); }, 1100);
   el('exercise').hidden = true; el('suspension').hidden = false;
   el('reason').textContent = reason;
   el('capture').hidden = !image;
@@ -142,8 +158,40 @@ function suspend(reason) {
   el('start').disabled = true; el('share').disabled = false;
   log(reason + (image ? ' Captura local obtida.' : ' Captura indisponível.'));
 }
+async function captureAfterDeparture(epoch) {
+  if (epoch !== captureEpoch || !suspended) { return; }
+  var track = stream && stream.getVideoTracks()[0];
+  var away = document.hidden || !document.hasFocus();
+  var image = null, bitmap = null, method = "vídeo partilhado";
+  try {
+    if (!hasScreen()) { throw new Error("A partilha terminou."); }
+    if (typeof ImageCapture === "function") {
+      try {
+        bitmap = await new ImageCapture(track).grabFrame();
+        if (epoch !== captureEpoch || !suspended || !hasScreen()) { return; }
+        away = document.hidden || !document.hasFocus();
+        var canvas = document.createElement("canvas");
+        canvas.width = Math.min(1280, bitmap.width);
+        canvas.height = Math.round(bitmap.height * canvas.width / bitmap.width);
+        canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        image = canvas.toDataURL("image/jpeg", 0.75); method = "novo fotograma da partilha";
+      } catch (e) { image = captureFrame(); }
+    } else { image = captureFrame(); }
+    if (epoch !== captureEpoch || !suspended) { return; }
+    el("captureAfter").hidden = !image;
+    if (image) { el("captureAfter").src = image; }
+    el("captureAfterInfo").textContent = image
+      ? "Obtida às " + new Date().toLocaleTimeString("pt-PT") + " — " + method + ". " +
+        (away ? "A página estava oculta ou sem foco." : "Já tinhas regressado ao teste; a imagem pode mostrar novamente esta página.")
+      : "A imagem posterior não ficou disponível. A partilha ou a atualização de fotogramas pode ter sido interrompida.";
+    log(image ? "Captura posterior obtida; " + (away ? "página sem foco/oculta." : "página já ativa.") : "Captura posterior indisponível.");
+  } catch (e) {
+    if (epoch === captureEpoch && suspended) { el("captureAfterInfo").textContent = "Captura posterior indisponível: " + e.message; }
+  } finally { if (bitmap && typeof bitmap.close === "function") { bitmap.close(); } }
+}
 function authorizeResume() {
   if (!suspended) { return; }
+  cancelPendingCapture();
   suspended = false; el('suspension').hidden = true;
   el('start').disabled = !hasScreen(); el('share').disabled = false;
   setState('Retoma autorizada na simulação', 'ready');
