@@ -144,7 +144,7 @@ function suspend(reason) {
   var image = captureFrame();
   el('captureAfter').hidden = true; el('captureAfter').removeAttribute('src');
   el('captureAfterInfo').textContent = 'A aguardar um novo fotograma após a saída...';
-  afterTimer = setTimeout(function() { afterTimer = null; captureAfterDeparture(epoch); }, 2000);
+  afterTimer = setTimeout(function() { afterTimer = null; captureAfterDeparture(epoch); }, 1000);
   el('exercise').hidden = true; el('suspension').hidden = false;
   el('reason').textContent = reason;
   el('capture').hidden = !image;
